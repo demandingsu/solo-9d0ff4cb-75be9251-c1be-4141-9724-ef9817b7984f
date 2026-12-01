@@ -169,6 +169,7 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     state = load_state(conn)
     return {
         "limits": {"films": config.FILM_LIMIT, "judges": config.JUDGE_LIMIT},
+        "current_round": db.get_current_round(conn),
         "films": [_film_view(conn, f) for f in state.films],
         "judges": [_judge_view(conn, j) for j in state.judges],
         "assignments": [
@@ -219,7 +220,8 @@ a.sec{background:#0f766e} ul li{margin:6px 0}
 本数据下仅撤销 1 条在任未交任务（A-0010）+ J6 的 6 条未交任务，新发 7 个指派号。</li>
 <li>对被撤号（如 <code>A-0007</code>）再交评语 → 410 指派号已作废；对新号（如 <code>A-0017</code>）交评语 → 200。</li>
 <li>构造排不齐的场景（收紧上限/片目）后再次改派 → 409 <code>infeasible</code>，原分工不变。</li>
-<li><code>POST /api/admin/reset</code>（compose 已开启 ALLOW_RESET）可随时恢复演示数据。</li>
+<li><code>POST /api/admin/reset</code>（compose 已开启 ALLOW_RESET）开启新一轮：清空上轮分工/评语并恢复演示数据，
+但 16 条指派全部换发<em>从未用过的新号</em>；凭重置前旧号交评语 → 410，从没发过的号 → 404，重启后判定不变。</li>
 </ol>
 <p>详见仓库 <code>README.md</code> 与 <code>TEST_REPORT.md</code>。</p>
 </body></html>"""
@@ -405,11 +407,13 @@ def create_assignment(body: AssignmentCreateIn) -> dict[str, Any]:
             raise http_error(409, "judge_capacity_exceeded",
                              judge_id=body.judge_id, capacity=judge["capacity"])
 
-        aid = db.next_id(conn, "assignment", "A", width=4)
+        round_id = db.get_current_round(conn)
+        aid = db.next_assignment_id(conn, round_id=round_id)
         try:
             conn.execute(
-                "INSERT INTO assignments(id, film_id, judge_id, status) VALUES (?, ?, ?, 'pending')",
-                (aid, body.film_id, body.judge_id),
+                "INSERT INTO assignments(id, film_id, judge_id, status, round_id) "
+                "VALUES (?, ?, ?, 'pending', ?)",
+                (aid, body.film_id, body.judge_id, round_id),
             )
         except sqlite3.IntegrityError:
             raise http_error(409, "active_pair_already_exists",
@@ -423,11 +427,21 @@ def create_assignment(body: AssignmentCreateIn) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 @app.post("/api/assignments/{assignment_id}/reviews", tags=["reviews"],
-          summary="凭指派号提交评语；已交不可覆盖，已撤号返回 410")
+          summary="凭指派号提交评语；已交不可覆盖，已撤/已随重置作废的号返回 410，从未发过的号返回 404")
 def submit_review(assignment_id: str, body: ReviewIn) -> dict[str, Any]:
     with immediate_tx() as conn:
         row = conn.execute("SELECT * FROM assignments WHERE id=?", (assignment_id,)).fetchone()
         if row is None:
+            # 行不存在有两种含义，必须靠“永久指派号台账”区分：
+            # - 这个号历史上发过、但属于已被管理员重置清掉的旧轮次 -> 410（号已随轮次作废）；
+            # - 这个号从来没有发过 -> 404。台账不随重置清除，重启后判定同样成立。
+            if db.assignment_was_issued(conn, assignment_id):
+                raise http_error(
+                    410, "assignment_round_reset",
+                    assignment_id=assignment_id,
+                    message="该指派号属于重置前的演示轮次，已随重置作废；"
+                            "重置后同一部片的指派使用全新指派号，请凭新号交评语。",
+                )
             raise http_error(404, "assignment_not_found", assignment_id=assignment_id)
         if row["status"] == SUBMITTED:
             raise http_error(
@@ -445,14 +459,26 @@ def submit_review(assignment_id: str, body: ReviewIn) -> dict[str, Any]:
                 message="该指派号已在改派中作废；同一评委若再领该片会使用新指派号。",
             )
 
+        # 条件更新同时钉住 status 与 round_id：评语只能写进指派原属的那一轮。
+        # 重置会先删旧行再以新号建新行，绝不可能在同一 id 上换轮次命中本行；
+        # 与改派/重置并发时，写锁串行化后这里要么命中唯一的原轮次 pending 行，
+        # 要么命中 0 行并按最新状态给出准确错误。
         cur = conn.execute(
             "UPDATE assignments SET status='submitted', review_text=?, score=?, "
-            "submitted_at=datetime('now') WHERE id=? AND status='pending'",
-            (body.review, body.score, assignment_id),
+            "submitted_at=datetime('now') "
+            "WHERE id=? AND status='pending' AND round_id=?",
+            (body.review, body.score, assignment_id, row["round_id"]),
         )
         if cur.rowcount != 1:
-            # 并发改派抢先把它撤了：重新读取以给出准确状态。
-            latest = conn.execute("SELECT status FROM assignments WHERE id=?", (assignment_id,)).fetchone()
+            # 并发改派抢先把它撤了 / 轮次已切换：重新读取以给出准确状态。
+            latest = conn.execute(
+                "SELECT status FROM assignments WHERE id=? AND round_id=?",
+                (assignment_id, row["round_id"]),
+            ).fetchone()
+            if latest is None:
+                # 原轮次行已被重置清除：旧号在台账里仍是“已发过” -> 410。
+                raise http_error(410, "assignment_round_reset_during_submit",
+                                 assignment_id=assignment_id)
             if latest["status"] == "revoked":
                 raise http_error(410, "assignment_revoked_during_reassignment",
                                  assignment_id=assignment_id)
@@ -549,12 +575,13 @@ def _run_reassignment(exiting_judge_id: str, dry_run: bool) -> JSONResponse:
                 )
 
         created: list[dict[str, Any]] = []
+        round_id = db.get_current_round(conn)
         for c in plan.creates:
-            aid = db.next_id(conn, "assignment", "A", width=4)
+            aid = db.next_assignment_id(conn, round_id=round_id)
             conn.execute(
-                "INSERT INTO assignments(id, film_id, judge_id, status, reassignment_id) "
-                "VALUES (?, ?, ?, 'pending', ?)",
-                (aid, c.film_id, c.judge_id, rid),
+                "INSERT INTO assignments(id, film_id, judge_id, status, round_id, reassignment_id) "
+                "VALUES (?, ?, ?, 'pending', ?, ?)",
+                (aid, c.film_id, c.judge_id, round_id, rid),
             )
             created.append({"id": aid, "film_id": c.film_id, "judge_id": c.judge_id})
 
@@ -618,19 +645,29 @@ def reassign_by_path(exiting_judge_id: str, dry_run: bool = Query(False)) -> JSO
 # --------------------------------------------------------------------------- #
 
 @app.post("/api/admin/reset", tags=["admin"],
-          summary="清空并恢复内置演示数据（需 ALLOW_RESET=1）")
+          summary="清空并恢复内置演示数据（需 ALLOW_RESET=1）；开启新一轮，历史指派号全部作废且不再重发")
 def admin_reset() -> dict[str, Any]:
     if not config.ALLOW_RESET:
         raise http_error(403, "reset_disabled")
+    # 整个重置在一个 BEGIN IMMEDIATE 写事务内：清表、轮次 +1、重新播种、
+    # 台账发新号要么全部成功，要么任何一步抛错整体回滚——
+    # 回滚后原分工、评语与“已用指派号”状态与重置前完全一致。
     with immediate_tx() as conn:
-        reset_to_demo(conn)
+        new_round = reset_to_demo(conn)
         snap = snapshot(conn)
     return {
         "ok": True,
-        "message": "演示数据已重置：8 部片、6 名评委、初始 16 条指派（含 J6 两条已交评语）。",
+        "round": new_round,
+        "message": (
+            f"演示数据已重置为第 {new_round} 轮：8 部片、6 名评委、初始 16 条指派"
+            "（含 J6 两条已交评语）。上一轮分工与评语已清空；历史指派号永久保留为"
+            "“已用过”，本轮 16 条指派全部使用从未发过的新号；凭重置前的旧号交评语"
+            "将返回 410，从未发过的号仍返回 404。"
+        ),
         "counts": {
             "films": len(snap["films"]),
             "judges": len(snap["judges"]),
             "assignments": len(snap["assignments"]),
         },
+        "assignment_ids": [a["id"] for a in snap["assignments"]],
     }

@@ -88,12 +88,21 @@ def test_early_critical_review_makes_reassign_infeasible_and_keeps_original(clie
 
 def test_concurrent_race_reviews_vs_reassignment(live_server):
     """6 个退出者未交号同时交评语，主线程同时发起改派：
-    每个号的结局必须自洽——先交成则保留且不被撤，被撤则 410。"""
+    每个号的结局必须自洽——先交成则保留且不被撤，被撤则 410。
+
+    重置会开启新一轮并发全新指派号，因此目标号不能硬编码，
+    一律从重置后的当前状态里取 J6 的 6 条 pending 指派。
+    """
     base = live_server
     reset = httpx.post(base + "/api/admin/reset", timeout=10)
     assert reset.status_code == 200, reset.text
 
-    targets = ["A-0005", "A-0007", "A-0009", "A-0011", "A-0013", "A-0015"]
+    state0 = httpx.get(base + "/api/state", timeout=10).json()
+    targets = sorted(
+        a["id"] for a in state0["assignments"]
+        if a["judge_id"] == "J6" and a["status"] == "pending"
+    )
+    assert len(targets) == 6, targets
     barrier = threading.Barrier(len(targets) + 1)
     results: dict[str, int | str] = {}
     results_lock = threading.Lock()
@@ -154,9 +163,15 @@ def test_concurrent_race_reviews_vs_reassignment(live_server):
             raise AssertionError(f"{aid} unexpected result {code}")
 
     assert submitted_count + revoked_count == len(targets)
-    # 种子自带的两条 J6 评语始终在
-    assert rows["A-0001"]["status"] == "submitted"
-    assert rows["A-0003"]["status"] == "submitted"
+    # J6 的已交评语 = 种子自带的两条 + 竞态中先交成而保留下来的 pending。
+    j6_submitted = [
+        a for a in state["assignments"]
+        if a["judge_id"] == "J6" and a["status"] == "submitted"
+    ]
+    assert len(j6_submitted) == 2 + submitted_count
+    # 种子自带的两条评语内容始终保留（按片与评分核对，重置后是新号）。
+    seed_reviews = {a["film_id"]: a for a in j6_submitted if a["score"] in (88, 91)}
+    assert set(seed_reviews) == {"F01", "F02"}
 
     # 最终分工全局不变量
     judges = {j["id"]: j for j in state["judges"]}

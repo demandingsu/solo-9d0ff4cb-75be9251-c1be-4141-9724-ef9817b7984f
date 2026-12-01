@@ -8,6 +8,9 @@
   **最小化撤销在任评委的未交任务数**；排不齐则**原分工一字不动**；
 - 改派与交评语可任意交错：SQLite 写事务 + 条件更新保证「先交成的任务须保留」；
 - 被撤指派号立即作废（再交返回 `410`）；同一评委日后再领同一部片会拿到**新指派号**；
+- **重置演示开启新一轮**：清掉上一轮分工与评语、恢复演示数据，但所有历史发过的指派号
+  永久登记在「指派号台账」里不再重发——重置后凭旧号交评语返回 `410`，
+  从未发过的号仍返回 `404`，重启进程后判定不变；
 - 上限硬约束：**最多 8 部片、6 名评委**；
 - Docker Compose 一键启动，`http://localhost:8000/docs` 即 Swagger 演示页。
 
@@ -100,7 +103,20 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
    ```
 6. 排不齐的情形：把某位在任评委上限调小/片目删窄到无法覆盖，再改派会得到
    `409 {"status":"infeasible", ...}`，且没有任何指派被撤或新建。
-7. 恢复演示数据：`POST /api/admin/reset`（compose 与默认本地配置均开启 `ALLOW_RESET`）。
+7. 恢复演示数据（开启新一轮）：`POST /api/admin/reset`（compose 与默认本地配置均开启 `ALLOW_RESET`）。
+   重置会清空上一轮分工/评语并恢复 8 片 6 评委的演示分工，但 **16 条指派全部换发从未用过的新号**：
+   ```bash
+   # 假设重置前手里有一条旧号 A-0002
+   curl -X POST localhost:8000/api/admin/reset            # -> 200 {"round":2, "assignment_ids":[...]}
+   curl -X POST localhost:8000/api/assignments/A-0002/reviews \
+     -H 'Content-Type: application/json' -d '{"review":"凭旧号补交"}'
+   # -> 410 assignment_round_reset（重置前发过的号随旧轮次作废）
+   curl -X POST localhost:8000/api/assignments/A-9999/reviews \
+     -H 'Content-Type: application/json' -d '{"review":"瞎编的号"}'
+   # -> 404 assignment_not_found（这个号从来没有发过）
+   ```
+   响应里的 `assignment_ids` 即新一轮 16 个有效指派号；`GET /api/state` 的
+   `current_round` 为当前轮次，每条指派带 `round_id`。容器/进程重启后上述 410/404 判定不变。
 
 ---
 
@@ -114,15 +130,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | GET | `/api/judges` | 评委列表（含可评片目、上限、各状态计数、剩余容量） |
 | GET | `/api/assignments` | 指派列表，可按 `film_id / judge_id / status` 过滤 |
 | GET | `/api/assignments/{id}` | 单条指派（指派号） |
-| POST | `/api/assignments/{id}/reviews` | **凭指派号交评语**；body `{review, score?}`；已交→409，已撤→410，不存在→404 |
+| POST | `/api/assignments/{id}/reviews` | **凭指派号交评语**；body `{review, score?}`；已交→409，已撤/已随重置作废→410，从未发过→404（410 与 404 靠永久指派号台账区分，重启后一致） |
 | POST | `/api/reassignments` | **改派**；body `{exiting_judge_id, dry_run?}`；成功 200 `applied`，不可行 409 `infeasible` |
 | POST | `/api/reassignments/{judge_id}` | 路径别名，可加 `?dry_run=true` |
 | GET | `/api/reassignments` | 改派审计记录（含当时方案 JSON） |
 | POST | `/api/films` | 新增影片（≥8 部→409） |
 | POST | `/api/judges` | 新增评委（≥6 名→409），同时设置 `capacity` 与 `eligible_film_ids` |
 | PUT | `/api/judges/{id}` | 改姓名/上限/片目；不得使当前有效分工超限或失格，否则 409 |
-| POST | `/api/assignments` | 手工建指派（校验片满 2 人、片目、上限、同片同评委唯一） |
-| POST | `/api/admin/reset` | 清空并重新播种演示数据（`ALLOW_RESET=1`） |
+| POST | `/api/assignments` | 手工建指派（校验片满 2 人、片目、上限、同片同评委唯一）；新号经台账发放，绝不重发历史号 |
+| POST | `/api/admin/reset` | **开启新一轮**：清空业务数据并重新播种演示数据（`ALLOW_RESET=1`）；台账/轮次保留，新轮 16 条全用新号；整体事务，失败回滚 |
 
 错误体统一为 `{"detail": {"error": "<机器可读错误码>", ...}}`（改派不可行除外，
 它是带 `status:"infeasible"` 的直接响应体并附 `original_division`）。
@@ -134,17 +150,35 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
   `capacity` 即**评片上限**：该评委所有 `pending+submitted` 指派数不得超过它。
 - `judge_films(judge_id, film_id, PK(judge_id, film_id))` —— **各人的可评片目**。
 - `assignments` —— 分工与评语：
-  - `id` 即**指派号**（`A-0001` 单调递增）；
+  - `id` 即**指派号**（`A-0001` 起，序号取自台账，跨轮次永不复用）；
+  - `round_id` —— 该指派所属演示轮次；管理员每重置一次轮次 +1，
+    评语的条件更新同时钉住 `id` 与 `round_id`，**评语只能写进指派原属的那一轮**；
   - `status ∈ pending / submitted / revoked`；
   - `review_text / score / submitted_at` 评语；
   - `revoked_at / revoke_reason / reassignment_id` 撤号审计；
   - 部分唯一索引 `ux_assignments_active_pair ON (film_id, judge_id)
     WHERE status IN ('pending','submitted')`：同一对（片,评委）同时至多一条有效指派；
     旧号撤销后该行保留为历史，新指派用新号即可再次建立同一对。
+- `assignment_ledger(seq PK, assignment_id UNIQUE, round_id, issued_at)` —— **永久指派号台账**：
+  只要发过的号就登记，重置演示不清除。发号只取 `max(seq)+1`，因此任何历史轮次用过的号
+  （含旧 `counters` 计数器预占的号）都不会再发；重置后旧 `assignments` 行已删而台账行还在，
+  交评语时据此区分「重置前发过→410」与「从未发过→404」。
 - `reassignments` —— 每次改派的审计（`applied/infeasible`、撤销计数、完整方案 JSON）。
-- `counters` —— 指派号/改派号/自动编号的单调计数器。
+- `counters` —— 改派号/自动编号（`R-`、`F-`、`J-`）的单调计数器；**指派号不走此表**，
+  统一由 `assignment_ledger` 发放。
+- `meta` —— `current_round`（当前演示轮次）、`schema_version`、`seed_version` 等键值。
 
 数据库启用 WAL 与 `busy_timeout=10s`，外键开启。
+
+### 5.1 重置（轮次切换）与升级迁移语义
+
+- `POST /api/admin/reset` 在单个 `BEGIN IMMEDIATE` 事务内：`current_round += 1` →
+  清空 `assignments / reassignments / judge_films / films / judges` 与业务计数器
+  （**不清** `assignment_ledger` 与轮次 meta）→ 按演示数据重新播种，16 条指派经台账
+  全部领取新号。任何一步失败整体回滚，原分工、评语与已用号状态不变。
+- 旧版（v1，无 `round_id`、无台账）库启动时自动迁移：`assignments` 补 `round_id=1`、
+  原状态一行不动；现存指派号与旧 `counters('assignment')` 高水位（含中间空号）全部回填
+  台账，升级后新建指派从高水位之后发号。
 
 ## 6. 改派算法（`app/solver.py`，纯标准库、精确解）
 
@@ -170,31 +204,36 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 **事务与交错正确性**（`app/main.py`）：
 
-- 交评语与改派都在 `BEGIN IMMEDIATE` 写事务中进行，SQLite 写锁串行化；
-- 评语提交用条件更新 `... WHERE id=? AND status='pending'` 并核对 `rowcount=1`；
+- 交评语、改派、重置都在 `BEGIN IMMEDIATE` 写事务中进行，SQLite 写锁串行化；
+- 评语提交用条件更新 `... WHERE id=? AND status='pending' AND round_id=?` 并核对 `rowcount=1`；
   若改派先提交，评语事务在锁后读到 `revoked` → `410`；
   若评语先提交，改派事务的快照把它视为 `submitted` 固定边，方案自动保留它；
+- 若重置先提交，旧轮次行已被整体删除：条件更新命中 0 行，重新读取发现原轮次行不存在，
+  且台账仍记录该号「发过」→ `410 assignment_round_reset`；评语永远不会落到新一轮的行上；
 - 改派应用时每条撤销也带 `AND status='pending'` 条件并核对行数，
-  落库后再跑一次 `_check_applied_invariants`；任何异常整体回滚，不会出现半套分工。
+  落库后再跑一次 `_check_applied_invariants`；任何异常整体回滚，不会出现半套分工；
+- 重置事务中途失败同样整体回滚：分工、评语、台账（已用号状态）与轮次号全部保持重置前状态。
 
 ## 7. 目录与测试
 
 ```
 app/            FastAPI 应用
   config.py     环境变量配置（FESTIVAL_DB / SEED_DEMO / ALLOW_RESET …）
-  db.py         schema、连接、立即写事务、状态快照、编号
-  seed.py       8 片 6 评委演示数据
+  db.py         schema、连接、立即写事务、状态快照、台账发号、v1→v2 迁移
+  seed.py       8 片 6 评委演示数据（经台账发号）、重置（轮次 +1、保留台账）
   solver.py     最小费用最大流改派求解器 + 方案校验
   schemas.py    Pydantic 请求模型
   main.py       全部 HTTP 接口与事务编排
-tests/          pytest（323 个用例）
+tests/          pytest（333 个用例）
   oracle.py     暴力最优解 oracle
   test_solver.py    种子最优性 + 300 随机对拍 + 边界
   test_api.py       接口/限额/评语/改派/两轮新号规则
   test_interleave.py 顺序交错 + 真实 uvicorn 并发竞态
+  test_reset_rounds.py 重置轮次：新号不重发、旧号 410/未知号 404（含重启）、
+                        评语不串轮、重置失败回滚、交评语撞重置、v1 库升级迁移
 scripts/
   evaluate_seed.py          种子方案 vs oracle 打印
-  live_interleave_check.py  子进程启动 uvicorn 的 23 项端到端实测
+  live_interleave_check.py  子进程启动 uvicorn 的 34 项端到端实测（含重启后 410/404）
 Dockerfile  docker-compose.yml  requirements.txt  pytest.ini
 ```
 

@@ -1,174 +1,173 @@
 # 实测报告与交付说明
 
 日期：2026-12-01
-范围：短片节评委改派服务（FastAPI + SQLite + Docker Compose）的实现核对与交评语/改派交错实测。
+范围：管理员重置演示后「发号 / 收评语」流程缺陷的修复核对，以及交评语/改派/重置交错实测。
+
+## 0. 本次修复的问题与方案
+
+### 缺陷现象
+
+管理员 `POST /api/admin/reset` 恢复演示时，旧实现把 `counters` 整张表删掉并把指派号计数器
+重置回 16，随后重新播种的 16 条指派重新占用 `A-0001…A-0016`。于是：
+
+- 评委拿着重置**前一轮**发的指派号（如 `A-0002`）来交评语时，该号恰好被新一轮的另一条
+  指派复用——评语会写到**新一轮的片子**上（串轮）；
+- 重置前发过、但新一轮没用到的号（如改派新发的 `A-0017…`）行已被删除，交评语只能得到
+  语义错误的 404，无法表达「号曾经发过、已随轮次作废」。
+
+### 修复设计（轮次 + 永久指派号台账）
+
+1. 新增 `assignment_ledger(seq PK, assignment_id UNIQUE, round_id, issued_at)`：
+   **只要发过的指派号就永久登记，重置不清除**。发号统一走 `db.next_assignment_id()`，
+   序号只取台账 `max(seq)+1`，恢复演示、手工派片、改派新建都不可能重发历史号。
+2. `assignments` 增加 `round_id`；`meta.current_round` 记录当前轮次，每次重置 +1。
+   交评语的条件更新钉住 `id AND status='pending' AND round_id=?`，
+   **评语只能写进指派原属的那一轮**。
+3. 重置在单个 `BEGIN IMMEDIATE` 事务内：轮次 +1 → 清业务表（不清台账/轮次 meta）→
+   重新播种并经台账发 16 个全新号；任何一步失败整体回滚。
+4. 交评语端点按台账区分两种「查无此行」：台账有记录 → `410 assignment_round_reset`；
+   台账无记录（从未发过）→ `404 assignment_not_found`。判定只依赖磁盘上的台账，重启不变。
+5. v1 → v2 启动迁移：旧库自动补 `round_id` 列（老行归第 1 轮、状态一行不动），
+   现存指派号与旧 `counters('assignment')` 高水位（含中间空号）全部回填台账，
+   升级后新建指派从高水位之后发号。
 
 ## 1. 测试环境
 
 | 项 | 实际值 |
 | --- | --- |
-| OS | Linux 6.8（Debian 12 用户态），uid 1001，无 sudo |
+| OS | Linux 6.8（Debian 12 用户态），无 sudo |
 | Python | 3.11.2 |
-| SQLite（模块自带） | 3.40.1（支持 `RETURNING`/部分索引/WAL） |
+| SQLite（标准库） | 3.40.1（部分索引/WAL/ALTER TABLE 支持） |
 | 运行依赖（`requirements.txt` 钉版） | fastapi 0.115.6、uvicorn[standard] 0.34.0、pydantic 2.10.4 |
-| 测试依赖 | pytest 8.3.4、httpx 0.28.1（装在独立虚拟环境 `/tmp/venv`） |
-| Docker | **本沙箱无 docker/podman/containerd 二进制与守护进程，且 `unshare -Ur` 被禁止**，无法实际执行 `docker compose up` |
+| 测试依赖 | pytest、httpx（沙箱无 venv/pip，经 `get-pip.py --target=/tmp/pylibs` 装入隔离目录，未污染系统站点） |
+| Docker | **本沙箱无 docker/podman 二进制与守护进程**，无法实际执行 `docker compose up`；已用与 Dockerfile 完全相同的 uvicorn CMD + 独立数据目录做等价实测 |
 
-为尽量等价验证容器路径，另建干净虚拟环境 `/tmp/cvenv`，仅 `pip install -r requirements.txt`
-（解析结果与钉版完全一致：fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4），
-并用其中的 `python -m uvicorn app.main:app --host 127.0.0.1 --port <随机>`
-（与 Dockerfile `CMD` 相同的命令）跑通全部端到端实测（23/23）。
-`docker-compose.yml` 已用 YAML 解析校验（服务、端口 `8000:8000`、命名卷 `festival-data`、
-build context `.` 均正确）；Dockerfile 为标准 `python:3.11-slim-bookworm` + 分层 pip 安装 +
-`/api/health` HEALTHCHECK。
+`docker-compose.yml` 已通过 YAML 解析校验：服务 `festival-api`、端口 `8000:8000`、
+命名卷 `festival-judge-data:/data`、`SEED_DEMO=1`、`ALLOW_RESET=1`、build context `.` 均正确。
 
-## 2. 自动化测试：323 个用例全部通过
+## 2. 自动化测试：333 个用例全部通过
 
-命令：`/tmp/venv/bin/python -m pytest tests/ -q`
+命令：`PYTHONPATH=/tmp/pylibs:/workspace python3 -m pytest tests/ -q`
 
 ```
-323 passed, 3 warnings in ~4.1s
+333 passed, 3 warnings in ~7.7s
 ```
 
-| 文件 | 用例数 | 覆盖 |
-| --- | ---: | --- |
-| `tests/test_solver.py` | 303 | 演示种子最优解与暴力 oracle 一致（R=1）；**300 个随机小实例**求解器 vs 独立暴力穷举的可行性与最小撤销数逐项对拍；退出者不存在、容量不足不可行等边界；结果确定性 |
-| `tests/test_api.py` | 17 | 快照/种子数据、交评语成功/重复 409/校验 422/404、dry-run 不落库、J6 正式改派全流程、废号 410、新号 A-0017 交评、重复改派幂等零变更、不可行 409 且原分工保留、8 片/6 评委限额、手工指派四类约束、改上限/片目不得破坏现状、重置与 403、撤号后同片同人新号（A-0001→A-0002）、**两轮改派把 R1 撤销的 (J5,F05)=A-0010 以新号 A-0025 重新领回**、路径别名 |
-| `tests/test_interleave.py` | 3 | 顺序交错（先交 A-0006 再改派，最优值与 oracle 一致）；关键任务 A-0010 先交导致排不齐→409 且原号仍可用；**真实 uvicorn 子线程服务器上 6 个交评线程与改派请求的并发竞态** |
+| 文件 | 覆盖 |
+| --- | --- |
+| `tests/test_solver.py`（303） | 演示种子最优解与暴力 oracle 一致（R=1）；300 个随机实例求解器 vs 暴力穷举对拍；边界与确定性 |
+| `tests/test_api.py`（17） | 快照/种子、交评语 200/409/422/404、dry-run、J6 改派全流程、废号 410、新号交评、不可行保留原分工、限额、手工指派约束、两轮改派新号规则、重置与 403 |
+| `tests/test_interleave.py`（3） | 顺序交错（oracle 对拍）；关键任务先交→排不齐→原分工保留；**真实 uvicorn 上 6 线程交评 vs 改派竞态**（已改为按重置后动态取号） |
+| `tests/test_reset_rounds.py`（10，本次新增） | 见下 |
 
-稳定性：
+新增的重置轮次用例：
 
-- 并发竞态用例单独重复 **30 次全部通过**（不同交错下「先交成保留 / 撞撤号 410」的比例
-  从 0:6 到 6:0 不等，结局断言均自洽）；
-- 全量套件连续多轮 `322/323 passed`（新增别名用例后为 323），并做过 10 轮压力循环。
+- `test_reset_issues_brand_new_ids_and_keeps_demo_shape`：重置后 16 条全是新号（A-0024…A-0039）、
+  轮次戳正确、演示分工结构与 J6 两条已交评语恢复、改派审计清空；
+- `test_manual_and_reassignment_creates_never_reuse_after_reset`：手工派片与改派新建都接续高水位发新号；
+- `test_multiple_resets_keep_advancing_ids`：连续三次重置，轮次 2/3/4，号零重复；
+- `test_old_numbers_return_410_and_unknown_numbers_404_after_reset`：旧轮次各形态号（pending/revoked/
+  改派新发/已交）重置后交评语一律 410 `assignment_round_reset`，从未发过的号 404，新轮号 200；
+- `test_410_and_404_survive_restart`：重新 `init_db` 模拟进程重启后 410/404/200 判定不变；
+- `test_review_never_crosses_rounds`：同 (片,评委) 跨轮由新号承担，旧号无法把评语串到新轮行；
+- `test_failed_reset_rolls_back_everything`：monkeypatch 让重新播种抛错，轮次/指派集合/评语/
+  J6 活跃状态/台账快照全部保持重置前，故障排除后重置仍成功；
+- `test_concurrent_review_vs_reset_is_serialized`：真实 uvicorn 上 6 线程交评与重置并发，
+  写锁串行，先交成的评语随旧轮被清（旧号之后 410），新轮行干净无串轮评语；
+- `test_upgrade_backfills_ledger_and_keeps_existing_status` /
+  `test_upgrade_without_counter_still_backfills_existing_ids`：白盒构造 v1 库（含/不含旧计数器），
+  迁移后原状态保留、高水位内号全部登记、升级后新号从高水位之后发放、再重置旧号全 410。
 
-求解器与 oracle 在演示种子上的对照输出（`scripts/evaluate_seed.py`）：
+## 3. 端到端实测（真实 uvicorn 子进程，等价容器 CMD）
 
-```
-=== solver ===
-feasible: True reason: None
-metrics: {'films': 8, 'judges_available': 5, 'slots_filled_by_flow': 14,
- 'kept_incumbent_pending': 7, 'revoked_incumbent_pending': 1,
- 'revoked_exiting_pending': 6, 'created_new_assignments': 7,
- 'fixed_submitted_reviews': 2}
-incumbent revoke: A-0010 (F05,J5)
-oracle: feasible True min revoked incumbent: 1
-MATCH: solver optimum = oracle optimum
-verify problems: []
-```
-
-## 3. 端到端实测：交评语与改派交错（真实 HTTP 子进程）
-
-命令：`/tmp/venv/bin/python scripts/live_interleave_check.py`
-（另用钉版干净环境 `/tmp/cvenv` 复跑一次，结果相同）
+### 3.1 全量交错脚本 `scripts/live_interleave_check.py`：34/34 通过
 
 ```
 ================ 实测汇总 ================
-通过 23/23
-SCRIPT_EXIT=0
+通过 34/34
 ```
 
-四个阶段的实测结果（节选最终一次运行 `/tmp/live-final.log`）：
+五个阶段（脚本内号均按重置后的当前状态动态获取，不再硬编码）：
 
-- **Phase 0 `/docs`**：`GET /docs` → 200 且页面含 Swagger；`/openapi.json` 注册 11 个路径，
-  含 `/api/reassignments`、`/api/reassignments/{exiting_judge_id}`、
-  `/api/assignments/{assignment_id}/reviews`、`/api/admin/reset`。
-- **Phase 1 顺序交错**：重置后先交 `A-0006`（J3/F03）→200；对「交完评语的库状态」用独立
-  暴力 oracle 得最小撤销数 1；`dry_run` 返回 `api_R=1 oracle_R=1`；正式改派 →200 applied，
-  指标 `slots_filled_by_flow=13, kept=6, revoked_incumbent=1, revoked_exiting=6, created=7`
-  （A-0006 转为固定边后需求少 1）；`A-0006` 仍为 submitted 且评语原文在；
-  被撤号 `A-0007` 再交 → **410**；新发首号 `A-0017` 交评 → **200**；改派后全局不变量通过。
-- **Phase 2 排不齐保留原分工**：重置后先交基线中唯一会被撤的在任任务 `A-0010`（J5/F05）。
-  实测发现这会使 J5 上限被已交任务占满、全局覆盖无解（求解器与暴力 oracle 均判不可行）：
-  改派返回 **409 `infeasible`**，响应附 `original_division`；全库无 revoked 行、J6 仍 `is_active=1`、
-  审计留一条 `infeasible`；原指派号 `A-0007` 照常交评 →200。这正是题目要求的
-  「排不齐就保留原分工」在交错场景下的行为。
-- **Phase 3 真实并发竞态**：6 个 J6 未交号 `A-0005/0007/0009/0011/0013/0015` 由 6 个线程
-  在同一屏障后同时交评，主线程同时 POST 改派。多轮运行中观测到各种胜负组合，例如：
-  `6 个并发交评：1 个先交成并保留，5 个撞上撤号返回 410`；
-  压力运行中还出现过 `5 保留 / 1 撤`、`0 保留 / 6 撤`、`2 保留 / 4 撤` 乃至
-  `6 保留 / 0 撤`（此时 J6 全部评语先交成，方案零新建、零在任撤销，改派仍正确 applied）。
-  每个号都校验了 HTTP 结局与数据库状态、撤销清单完全一致；撤号二次提交仍 410；
-  种子 `A-0001/A-0003` 两条 J6 评语始终 submitted；竞态后每片 2 名不同评委、片目/上限全部满足。
-- **Phase 4 重置**：`POST /api/admin/reset` →200，计数恢复 `films=8 judges=6 assignments=16`。
+- Phase 0：`GET /docs` Swagger UI 200，OpenAPI 含全部关键路径；
+- Phase 1：先交 J3/F03 评语再改派 J6，最小撤销数与暴力 oracle 一致；被撤号 410、新号 200；
+- Phase 2：J5/F05 先交 → 改派 409 infeasible，原分工不动、原号仍可交评；
+- Phase 3：6 个 J6 未交号并发交评 vs 同时改派，结局全部自洽（实测一次为 2 先交成 / 4 撞 410），
+  种子两条 J6 评语始终保留；
+- **Phase 4 重置发新号**：轮次 +1；16 个新号与历史号零重叠；新行全部盖新轮 `round_id`；
+  重置前旧号交评语 → `410 assignment_round_reset`；从未发过的 A-9999 → 404；新轮 pending 号 → 200；
+- **Phase 5 重启持久化**：同一数据库文件上启动第二个 uvicorn 进程，轮次保持，
+  旧号仍 410、未知号仍 404、当前轮号交评 200。
 
-另在 8000 端口按容器 CMD 做了 curl 冒烟（`FESTIVAL_DB=/tmp/smoke-festival.db`）：
+### 3.2 重置失败回滚专项（真实 HTTP，故障注入）
+
+独立脚本在 uvicorn 运行期注入「重新播种阶段抛 `RuntimeError`」：
 
 ```
-GET /api/health -> {"status":"ok", ...}
-GET /docs -> 200 text/html; charset=utf-8（页面标题“短片节评委改派接口”）
-POST /api/reassignments/J6 -> 200 applied R-001
-  metrics: revoked_incumbent_pending=1, revoked_exiting_pending=6, created_new_assignments=7
-  first created: {'id': 'A-0017', 'film_id': 'F03', 'judge_id': 'J2'}
-POST /api/assignments/A-0007/reviews -> HTTP 410
-  {"detail":{"error":"assignment_revoked","assignment_id":"A-0007",
-   "revoke_reason":"reassignment:R-001:exiting", ...}}
+[before] round=1 assignments=23 reassignments=1 J6_active=0 review_on=A-0002
+[failed reset] status = 500
+  [PASS] 轮次不变
+  [PASS] 指派集合不变
+  [PASS] 指派数量不变
+  [PASS] 改派审计不变
+  [PASS] J6 活跃状态不变
+  [PASS] 评语原样保留
+  [PASS] 回滚后服务仍可正常交评语
+  [PASS] 故障排除后重置成功
+  [PASS] 成功重置发全新号
+  [PASS] 成功重置恢复 16 条
+RESET-FAILURE E2E: ALL PASS
 ```
 
-冒烟后已停止该进程并清理临时库；`/workspace/data` 未留下数据库文件。
+### 3.3 Compose 等价两启持久卷实测：16/16 通过
 
-## 4. 核对改动中发现并修复的问题
+以独立目录模拟命名卷 `festival-judge-data:/data`，用 Dockerfile 同款
+`uvicorn app.main:app --host 127.0.0.1 --port <port>` 两度启动（首次空卷播种 → 停进程 →
+同卷重启）。关键结果：
 
-1. **校验器误判退出者上限**：初版 `verify_plan` 对退出者已交（可能占满其上限）的固定边
-   也做容量校验，导致随机对拍中把合法流方案误判为 `plan_verification_failed`。
-   已改为退出者不参与改派后容量约束（其已交评语照算、且禁止给它新建边），与求解器语义一致。
-2. **落库后重复用“改前快照方案”校验**：应用撤销后旧号已是 `revoked`，旧校验会误报
-   “decision references non-pending assignment”。改为新增 `_check_applied_invariants`
-   直接校验落库后的最终数据库状态。
-3. **`JSONResponse` 位置参数误用**：dry-run 分支写成 `JSONResponse(200, payload)`，
-   Starlette 把 payload 当成 `status_code` 抛 `TypeError`；改为关键字参数。
-   该问题由 `test_dry_run_does_not_mutate` 立即捕获。
-4. **测试夹具被 lifespan 重新播种**：`empty_client` 用例进入 TestClient 上下文触发 startup，
-   空库被演示数据播种，导致限额用例假失败；夹具改为显式建库、不进入上下文
-   （真实 uvicorn 夹具与容器启动仍走 lifespan 播种）。
-5. **竞态测试对“零新建”的假设**：压力循环中偶发 `created[0]` IndexError——当 6 个退出者
-   任务全部先交成时，最优方案确实不需要新号。测试改为有新号验新号、无新号则验保留号；
-   修复后竞态用例 30/30 稳定。
+- 首次播种 16 条、轮次 1、号 A-0001…A-0016；改派新发 A-0017…A-0023；
+- 重置 → 轮次 2、16 个全新号 A-0024…A-0040 之前；旧号 410、A-9999 404、新号 200；
+- **重启后**：轮次仍为 2，第一轮旧号与 A-0017 仍 410、A-9999 仍 404、当前轮号 200；
+- 重启后再重置 → 轮次 3、A-0040…A-0055，第 2 轮号在第 3 轮交评语 410。
 
-此外，实测确认了两个重要的领域语义并固化为回归测试：
-
-- 基线方案的唯一在任撤销 `A-0010`（J5/F05）若在改派前已交评语，改派会因容量耦合变为
-  不可行，系统正确保留原分工（`test_early_critical_review_makes_reassign_infeasible_and_keeps_original`）。
-- 两轮改派可完整演示新号规则：R1 撤销 `A-0010` 后放开容量，R2 换掉 J3，
-  求解器让 J5 以**新号 `A-0025`** 重新领 F05；旧号 `A-0010` 仍 410，新号交评 200
-  （`test_two_round_reassignment_brings_back_pair_with_new_number`）。
-
-## 5. 交付物清单（`/workspace`）
+### 3.4 物理 schema 抽查（全新库）
 
 ```
-Dockerfile                     容器镜像（python:3.11-slim，钉版依赖，HEALTHCHECK）
-docker-compose.yml             Compose 服务：8000 端口、/data 命名卷、环境开关
-requirements.txt               fastapi/uvicorn/pydantic 钉版
-pytest.ini                     测试配置
-README.md                      实现与使用说明（含 /docs 演示脚本、API、算法、并发）
-TEST_REPORT.md                 本报告
-.dockerignore / .gitignore
-app/
-  config.py                    环境配置
-  db.py                        schema/WAL/写事务/快照/编号
-  seed.py                      8 片 6 评委演示数据
-  solver.py                    最小费用最大流精确求解 + 方案校验
-  schemas.py                   请求模型
-  main.py                      全部接口与事务编排
-tests/                         323 个 pytest 用例 + 暴力 oracle + 真实服务器竞态夹具
-scripts/
-  evaluate_seed.py             种子最优性对照脚本
-  live_interleave_check.py      23 项真实 HTTP 端到端交错实测（可重复执行）
+tables: assignment_ledger, assignments, counters, films, judge_films, judges,
+        meta, reassignments, ux_assignments_active_pair, ix_*
+assignments columns: id, film_id, judge_id, status, round_id, review_text, score,
+                     created_at, submitted_at, revoked_at, revoke_reason, reassignment_id
+assignment_ledger columns: seq, assignment_id, round_id, issued_at
+fresh seed: ledger 16 行 (1,A-0001,1)…；current_round=1；counters 无 assignment 行
 ```
 
-## 6. 余项与已知限制
+`scripts/evaluate_seed.py` 复跑：求解器最优解与暴力 oracle 仍 MATCH（R=1），verify 无问题。
 
-1. **未在本沙箱实际执行 `docker compose up`**：环境无 Docker 守护进程且禁止用户命名空间。
-   已完成的等价验证：compose YAML 解析通过；按 `requirements.txt` 在干净 venv 安装成功；
-   以 Dockerfile 同款 uvicorn CMD 在 8000 端口冒烟通过；端到端脚本在钉版环境 23/23。
-   在有 Docker 的机器上执行 `docker compose up --build` 即可按 README 第 1 节演示；
-   若镜像构建期拉取 `python:3.11-slim-bookworm` 或 pip 源受网络限制，需配置可用镜像源。
-2. 服务按题目规模设计为单进程 + SQLite（WAL）；已用多线程真实 HTTP 竞态验证写串行化与
-   状态自洽，但未做跨进程/多 worker 部署压测；compose 默认单副本。若未来多 worker，
-   需保证所有写路径仍走同一 SQLite 与 `BEGIN IMMEDIATE`（当前已满足），或迁移到 Postgres。
-3. 未做身份认证/授权与操作审计鉴权；`POST /api/admin/reset` 与片/评委管理接口面向秘书内网使用，
-   生产部署建议将 `ALLOW_RESET=0` 并在网关加鉴权。
-4. 评分为可选 `0–100` 整数、评语为纯文本（最长 4000 字）；题目只要求评语，评分字段为演示便利。
-5. 演示数据是刻意构造的“紧容量 + 片目冲突”算例（最优需撤 1 条在任任务），用于展示优化目标；
-   管理接口支持任意自定义数据与不可行场景，测试中已覆盖。
-6. 工作区改动未创建 git 提交（按约定仅在用户要求时提交）；当前分支 `main`，工作树新增上述文件。
+## 4. 交付物与改动文件
+
+```
+app/db.py     schema v2（assignment_ledger 表、assignments.round_id）、
+              next_assignment_id / assignment_was_issued / 轮次读写、
+              v1→v2 迁移 _migrate_legacy_db、init_db 升级入口
+app/seed.py   演示指派改为经台账发号（空库首播仍是 A-0001…A-0016）；
+              reset_to_demo 保留台账、轮次 +1、事务内重新播种
+app/main.py   交评语 410/404 台账判定 + round_id 条件更新；手工派片/改派经台账发号；
+              重置响应带 round 与新号清单；快照带 current_round；首页演示说明更新
+tests/test_reset_rounds.py  新增 10 个轮次/迁移/回滚/竞态用例
+tests/test_interleave.py    竞态用例改为动态取号并修正重置后 J6 已交数断言
+scripts/live_interleave_check.py  动态取号改造 + 新增 Phase 4/5（重置发号、重启持久化）
+README.md     缺陷语义、API、数据模型、迁移与演示脚本文档更新
+```
+
+## 5. 余项与已知限制
+
+1. **未在本沙箱实际执行 `docker compose up`**：环境无 Docker 守护进程。已完成的等价验证：
+   compose YAML 解析通过；钉版依赖装入隔离目录可正常导入；以 Dockerfile 同款 uvicorn CMD
+   完成 34 项交错实测、重置失败回滚专项与两启持久卷 16 项实测。在有 Docker 的机器上
+   `docker compose up --build` 后打开 `http://localhost:8000/docs` 即可按 README 演示。
+2. 旧版库为平滑升级：迁移只增列/增表/回填台账，不删改任何业务行；升级后第一轮的历史号
+   全部视为已用过，不会与升级后新发号冲突。
+3. 服务仍为单进程 + SQLite（WAL）；所有写路径走同一 `BEGIN IMMEDIATE`，多 worker 部署需
+   保持同一数据库文件或迁移 Postgres。
+4. 未做身份认证；生产建议 `ALLOW_RESET=0` 并在网关加鉴权。
+5. 工作区改动未创建 git 提交（按约定仅在用户要求时提交）。
